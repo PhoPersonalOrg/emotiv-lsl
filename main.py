@@ -136,6 +136,9 @@ _console_ctrl_handler = None  # ctypes callback ref; must stay alive
 TRAY_TITLE_NORMAL = "Emotiv LSL Server"
 TRAY_TITLE_DISCONNECTED = "Emotiv LSL — headset disconnected"
 FLASH_INTERVAL_SEC = 0.5
+DISCONNECT_NOTIFY_TITLE = "Emotiv LSL"
+DISCONNECT_NOTIFY_BODY = "Headset connection lost"
+DISCONNECT_POPOVER_SEC = 5.0
 
 _alert_active = False
 _alert_lock = threading.Lock()
@@ -144,6 +147,8 @@ _flash_thread = None
 _tray_icon = None
 _icon_normal = None
 _icon_alert = None
+_notify_timer = None
+_notify_generation = 0
 _app_exit_code = 0
 _quit_requested = threading.Event()
 
@@ -179,12 +184,99 @@ def load_tray_icons():
     return normal, alert
 
 
+def _play_disconnect_tone():
+    """Play a one-shot system exclamation tone on Windows (no-op elsewhere)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+    except Exception:
+        logging.getLogger("emotiv.tray").exception("disconnect tone failed")
+
+
+def _cancel_notify_timer():
+    """Cancel any pending auto-dismiss timer for the disconnect popover."""
+    global _notify_timer
+    timer = _notify_timer
+    _notify_timer = None
+    if timer is not None:
+        timer.cancel()
+
+
+def _dismiss_disconnect_popover():
+    """Hide a still-visible disconnect balloon and cancel its dismiss timer."""
+    _cancel_notify_timer()
+    icon = _tray_icon
+    if icon is None:
+        return
+    try:
+        icon.remove_notification()
+    except Exception:
+        logging.getLogger("emotiv.tray").exception("disconnect popover dismiss failed")
+
+
+def _show_disconnect_popover():
+    """Show a tray balloon and schedule self-dismissal after DISCONNECT_POPOVER_SEC."""
+    global _notify_timer, _notify_generation
+
+    icon = _tray_icon
+    if icon is None or not hasattr(icon, "notify"):
+        return
+    if hasattr(icon, "HAS_NOTIFICATION") and not icon.HAS_NOTIFICATION:
+        return
+
+    _cancel_notify_timer()
+    try:
+        icon.notify(DISCONNECT_NOTIFY_BODY, title=DISCONNECT_NOTIFY_TITLE)
+    except Exception:
+        logging.getLogger("emotiv.tray").exception("disconnect popover notify failed")
+        return
+
+    _notify_generation += 1
+    generation = _notify_generation
+
+    def _auto_dismiss():
+        global _notify_timer
+        if generation != _notify_generation:
+            return
+        _notify_timer = None
+        current = _tray_icon
+        if current is None:
+            return
+        try:
+            current.remove_notification()
+        except Exception:
+            logging.getLogger("emotiv.tray").exception(
+                "disconnect popover auto-dismiss failed"
+            )
+
+    timer = threading.Timer(DISCONNECT_POPOVER_SEC, _auto_dismiss)
+    timer.daemon = True
+    _notify_timer = timer
+    timer.start()
+
+
 def set_headset_alert(active: bool):
-    """Enable or disable the flashing disconnected tray/taskbar indicator."""
+    """Enable or disable the flashing disconnected tray/taskbar indicator.
+
+    On the rising edge (connected → disconnected), also play an audible tone
+    and show a self-dismissing tray balloon. On restore, clear the balloon.
+    """
     global _alert_active
     with _alert_lock:
+        was_active = _alert_active
         _alert_active = bool(active)
         should_flash = _alert_active
+        rising_edge = should_flash and not was_active
+        falling_edge = (not should_flash) and was_active
+
+    if rising_edge:
+        _play_disconnect_tone()
+        _show_disconnect_popover()
+    elif falling_edge:
+        _dismiss_disconnect_popover()
 
     _flash_taskbar(should_flash)
 
