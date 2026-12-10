@@ -22,3 +22,7 @@ templating/uv_deps_switcher/backups
 # hidapi shim build
 tools/hidapi_shim/build/
 
+
+# Change Clusters (local metadata — do not commit)
+.vscode/change-clusters/
+.change-clusters/
