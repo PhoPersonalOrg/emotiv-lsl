@@ -13,20 +13,31 @@ if str(ROOT) not in sys.path:
 
 # Stub GUI / device deps before importing main so headless CI can load the module.
 # pystray selects a native backend at import time (Gtk/AppIndicator on Linux).
+# Snapshot first, then restore after the import so later pytest modules still
+# load the real emotiv_lsl package (and a real PIL, if one gets imported).
+_STUBBED_MODULES = (
+    "pystray",
+    "PIL",
+    "PIL.Image",
+    "emotiv_lsl",
+    "emotiv_lsl.emotiv_epoc_x",
+    "emotiv_lsl.epocx_wire",
+)
+_previous_modules = {name: sys.modules.get(name) for name in _STUBBED_MODULES}
+
 _pystray_stub = types.ModuleType("pystray")
 _pystray_stub.Icon = mock.MagicMock()
 _pystray_stub.Menu = mock.MagicMock()
 _pystray_stub.MenuItem = mock.MagicMock()
 sys.modules["pystray"] = _pystray_stub
 
-if "PIL" not in sys.modules:
+if _previous_modules["PIL"] is None:
     _pil = types.ModuleType("PIL")
     _pil_image = types.ModuleType("PIL.Image")
     _pil.Image = _pil_image
     sys.modules["PIL"] = _pil
     sys.modules["PIL.Image"] = _pil_image
 
-# main imports Emotiv classes at module scope; this test only covers tray helpers.
 _emotiv_pkg = types.ModuleType("emotiv_lsl")
 _emotiv_epoc = types.ModuleType("emotiv_lsl.emotiv_epoc_x")
 _emotiv_epoc.EmotivEpocX = mock.MagicMock()
@@ -38,6 +49,12 @@ sys.modules["emotiv_lsl.epocx_wire"] = _emotiv_wire
 
 import main  # noqa: E402
 
+for _name, _previous in _previous_modules.items():
+    if _previous is None:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _previous
+
 
 class DisconnectNotifyTests(unittest.TestCase):
     def setUp(self):
@@ -47,11 +64,13 @@ class DisconnectNotifyTests(unittest.TestCase):
         main._tray_icon = None
         main._icon_normal = None
         main._icon_alert = None
+        main.console_visible = True
 
     def tearDown(self):
         main._cancel_notify_timer()
         main._alert_active = False
         main._tray_icon = None
+        main.console_visible = True
 
     def _fake_icon(self):
         icon = mock.MagicMock()
@@ -129,12 +148,73 @@ class DisconnectNotifyTests(unittest.TestCase):
             main._play_disconnect_tone()
 
     def test_on_connection_change_wires_alert(self):
-        with mock.patch.object(main, "set_headset_alert") as alert:
+        with mock.patch.object(main, "set_headset_alert") as alert, mock.patch.object(
+            main, "minimize_to_tray_after_connect"
+        ):
             main.on_connection_change(False)
             alert.assert_called_once_with(True)
             alert.reset_mock()
             main.on_connection_change(True)
             alert.assert_called_once_with(False)
+
+    def test_successful_connect_minimizes_to_tray_on_windows(self):
+        main._tray_icon = self._fake_icon()
+        with mock.patch.object(main.sys, "platform", "win32"), mock.patch.object(
+            main, "hide_console", return_value=True
+        ) as hide, mock.patch.object(main, "set_headset_alert"):
+            main.on_connection_change(True)
+        hide.assert_called_once_with()
+
+    def test_reconnect_hides_again_only_if_console_was_restored(self):
+        main._tray_icon = self._fake_icon()
+
+        def _hide():
+            main.console_visible = False
+            return True
+
+        with mock.patch.object(main.sys, "platform", "win32"), mock.patch.object(
+            main, "hide_console", side_effect=_hide
+        ) as hide, mock.patch.object(main, "set_headset_alert"):
+            main.on_connection_change(True)
+            main.on_connection_change(True)  # still hidden; no second hide
+            self.assertEqual(hide.call_count, 1)
+            main.console_visible = True  # user restored the console
+            main.on_connection_change(True)
+        self.assertEqual(hide.call_count, 2)
+
+    def test_connect_does_not_minimize_when_console_already_hidden(self):
+        main._tray_icon = self._fake_icon()
+        main.console_visible = False
+        with mock.patch.object(main.sys, "platform", "win32"), mock.patch.object(
+            main, "hide_console"
+        ) as hide, mock.patch.object(main, "set_headset_alert"):
+            main.on_connection_change(True)
+        hide.assert_not_called()
+
+    def test_connect_does_not_minimize_off_windows(self):
+        main._tray_icon = self._fake_icon()
+        with mock.patch.object(main.sys, "platform", "linux"), mock.patch.object(
+            main, "hide_console"
+        ) as hide, mock.patch.object(main, "set_headset_alert"):
+            main.on_connection_change(True)
+        hide.assert_not_called()
+
+    def test_disconnect_does_not_minimize(self):
+        main._tray_icon = self._fake_icon()
+        with mock.patch.object(main.sys, "platform", "win32"), mock.patch.object(
+            main, "hide_console"
+        ) as hide, mock.patch.object(main, "set_headset_alert"):
+            main.on_connection_change(False)
+        hide.assert_not_called()
+
+    def test_connect_without_tray_does_not_minimize(self):
+        # Replay/record runs the same callback with no tray icon.
+        main._tray_icon = None
+        with mock.patch.object(main.sys, "platform", "win32"), mock.patch.object(
+            main, "hide_console"
+        ) as hide, mock.patch.object(main, "set_headset_alert"):
+            main.on_connection_change(True)
+        hide.assert_not_called()
 
 
 if __name__ == "__main__":

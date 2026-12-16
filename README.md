@@ -151,7 +151,7 @@ pixi run python main.py
    ```bash
    python main.py
    ```
-   On Windows, the live tray app flashes the tray/taskbar if an established headset EEG link is lost. It also plays a system exclamation tone and shows a self-dismissing tray balloon (`Headset connection lost`, ~5s). Reconnect clears the flash and balloon.
+   On Windows, the console stays visible while the headset link is still coming up. After the first successful EEG connection (and again if you restore the console and the link comes back), the window hides to the system tray. Left-click the tray icon, or choose **Toggle Console**, to show it again; **Exit** quits. The same tray flashes the icon and taskbar if an established headset EEG link is later lost, plays a system exclamation tone, and shows a self-dismissing balloon (`Headset connection lost`, ~5s). Reconnect clears the flash and balloon. This tray behavior is Windows-only; macOS and Linux keep the console in the foreground.
 3. **Visualize the signal**:
    - In the conda environment, install and launch `bsl_stream_viewer`:
      ```bash

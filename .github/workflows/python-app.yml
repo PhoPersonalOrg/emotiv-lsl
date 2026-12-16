@@ -25,9 +25,24 @@ jobs:
         python-version: "3.10"
     - name: Install dependencies
       run: |
+        sudo apt-get update -y
+        sudo apt-get install -y libhidapi-dev libhidapi-hidraw0 libhidapi-libusb0
+        # pylsl==1.16.2 does not bundle liblsl. Build or reuse a system copy
+        # and export it for the pytest step.
+        lib_line="$(bash scripts/install_liblsl_linux.sh | tail -n 1)"
+        lib_path="${lib_line#LIBLSL_PATH=}"
+        if [ ! -f "$lib_path" ]; then
+          echo "install_liblsl_linux.sh did not return a library file: ${lib_line}" >&2
+          exit 1
+        fi
+        echo "PYLSL_LIB=${lib_path}" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$(dirname "${lib_path}"):${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
         python -m pip install --upgrade pip
-        pip install flake8 pytest
+        pip install flake8 pytest "attrs>=22.2.0,<23" pytz
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+        # Imported by emotiv_lsl.emotiv_base. Install without deps so pip does
+        # not upgrade the pinned numpy/pylsl stack.
+        pip install "git+https://github.com/CommanderPho/phopylslhelper.git" --no-deps
     - name: Lint with flake8
       run: |
         # stop the build if there are Python syntax errors or undefined names
