@@ -13,20 +13,31 @@ if str(ROOT) not in sys.path:
 
 # Stub GUI / device deps before importing main so headless CI can load the module.
 # pystray selects a native backend at import time (Gtk/AppIndicator on Linux).
+# Snapshot first, then restore after the import so later pytest modules still
+# load the real emotiv_lsl package (and a real PIL, if one gets imported).
+_STUBBED_MODULES = (
+    "pystray",
+    "PIL",
+    "PIL.Image",
+    "emotiv_lsl",
+    "emotiv_lsl.emotiv_epoc_x",
+    "emotiv_lsl.epocx_wire",
+)
+_previous_modules = {name: sys.modules.get(name) for name in _STUBBED_MODULES}
+
 _pystray_stub = types.ModuleType("pystray")
 _pystray_stub.Icon = mock.MagicMock()
 _pystray_stub.Menu = mock.MagicMock()
 _pystray_stub.MenuItem = mock.MagicMock()
 sys.modules["pystray"] = _pystray_stub
 
-if "PIL" not in sys.modules:
+if _previous_modules["PIL"] is None:
     _pil = types.ModuleType("PIL")
     _pil_image = types.ModuleType("PIL.Image")
     _pil.Image = _pil_image
     sys.modules["PIL"] = _pil
     sys.modules["PIL.Image"] = _pil_image
 
-# main imports Emotiv classes at module scope; this test only covers tray helpers.
 _emotiv_pkg = types.ModuleType("emotiv_lsl")
 _emotiv_epoc = types.ModuleType("emotiv_lsl.emotiv_epoc_x")
 _emotiv_epoc.EmotivEpocX = mock.MagicMock()
@@ -37,6 +48,12 @@ sys.modules["emotiv_lsl.emotiv_epoc_x"] = _emotiv_epoc
 sys.modules["emotiv_lsl.epocx_wire"] = _emotiv_wire
 
 import main  # noqa: E402
+
+for _name, _previous in _previous_modules.items():
+    if _previous is None:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _previous
 
 
 class DisconnectNotifyTests(unittest.TestCase):
