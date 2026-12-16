@@ -327,9 +327,30 @@ def stop_flash_thread():
         thread.join(timeout=2.0)
 
 
+def minimize_to_tray_after_connect() -> None:
+    """Hide the console after a successful headset link, on Windows only.
+
+    The live app already shows a tray icon (Toggle Console restores the
+    window; Exit quits). This runs from the connection callback, so the
+    console stays up while waiting for the headset, during replay/record
+    (no tray), and on every non-Windows platform.
+    """
+    if sys.platform != "win32" or _tray_icon is None or not console_visible:
+        return
+    if not hide_console():
+        return
+    print(
+        "Headset connected. Minimized to the system tray. "
+        "Use the tray icon to show the console or exit."
+    )
+
+
 def on_connection_change(connected: bool):
-    # Flash only after a prior successful connection has been lost
+    # Flash only after a prior successful connection has been lost.
+    # Hide to the tray only once the link is actually up.
     set_headset_alert(not connected)
+    if connected:
+        minimize_to_tray_after_connect()
 
 
 def _get_console_hwnd():
@@ -380,16 +401,19 @@ def _flash_taskbar(active: bool):
     ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
 
 
-def hide_console():
+def hide_console() -> bool:
+    """Hide the console window. Returns True when a window was hidden."""
     global console_visible
     if sys.platform != "win32":
-        return
+        return False
     import ctypes
 
     hwnd = _get_console_hwnd()
-    if hwnd:
-        ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
-        console_visible = False
+    if not hwnd:
+        return False
+    ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    console_visible = False
+    return True
 
 
 def show_console():
