@@ -104,13 +104,11 @@ class EmotivBase(EasyTimeSyncParsingMixin):
 
     def get_lsl_outlet_eeg_stream_info(self) -> StreamInfo:
         """Create LSL stream for EEG sensor data"""
-        info = self.add_lsl_outlet_info_common(info=info)
-        return info
+        raise NotImplementedError('Specific hardware class (e.g. Epoc X) must override this to provide a concrete implementation.')
 
     def get_lsl_outlet_motion_stream_info(self) -> StreamInfo:
         """Create LSL stream info for motion sensor data (accelerometer + gyroscope)"""
-        info = self.add_lsl_outlet_info_common(info=info)
-        return info
+        raise NotImplementedError('Specific hardware class (e.g. Epoc X) must override this to provide a concrete implementation.')
     
 
     def get_lsl_outlet_raw_debugging_stream_info(self) -> StreamInfo:
@@ -130,8 +128,7 @@ class EmotivBase(EasyTimeSyncParsingMixin):
 
     def get_lsl_outlet_electrode_quality_stream_info(self) -> StreamInfo:
         """ Create LSL stream for EEG sensor quality data. Only active if `self.enable_electrode_quality_stream` is True """
-        info = self.add_lsl_outlet_info_common(info=info)
-        pass
+        raise NotImplementedError('Specific hardware class (e.g. Epoc X) must override this to provide a concrete implementation.')
     
         
 
