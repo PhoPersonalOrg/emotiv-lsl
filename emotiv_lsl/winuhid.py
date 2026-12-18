@@ -12,7 +12,6 @@ import os
 import sys
 from ctypes import (
     POINTER,
-    WINFUNCTYPE,
     c_ubyte,
     c_uint,
     c_ulong,
@@ -20,6 +19,12 @@ from ctypes import (
     c_void_p,
     c_wchar_p,
 )
+
+# WINFUNCTYPE is Windows-only; keep module importable on Linux/macOS CI.
+try:
+    from ctypes import WINFUNCTYPE
+except ImportError:  # pragma: no cover - non-Windows hosts
+    WINFUNCTYPE = ctypes.CFUNCTYPE
 from typing import Any, Optional, Union
 
 # Emotiv Epoc X EEG interface MI_01 (usage_page=0xFFFF, usage=2):

@@ -37,6 +37,8 @@ class EmotivBase(EasyTimeSyncParsingMixin):
     hid_read_timeout_ms: int = field(default=500)
     # Seconds without valid EEG after first connect before reporting disconnected
     disconnect_timeout_sec: float = field(default=3.0)
+    # Optional threading.Event set when the process is quitting; unblocks USB waits.
+    stop_event: Any = field(default=None)
 
     # def __attrs_post_init__(self):
     #     self.cipher = Cipher(self.serial_number)
@@ -221,8 +223,6 @@ class EmotivBase(EasyTimeSyncParsingMixin):
         hid_device = None
         recorder = self.wire_recorder
         if recorder is None and self.record_path is not None:
-            from emotiv_lsl.epocx_wire import WireSessionRecorder, header_from_hid_device
-
             # Header filled after HID open (or from replay serial).
             recorder = None  # created below once device info is known
             _pending_record_path = self.record_path
@@ -242,49 +242,107 @@ class EmotivBase(EasyTimeSyncParsingMixin):
                 recorder.open()
                 print(f"Recording replay→wire to {_pending_record_path}")
         else:
-            import hid
-            from emotiv_lsl.epocx_wire import WireSessionRecorder, header_from_hid_device
-            from emotiv_lsl.hid_device import open_emotiv_hid_device
+            from emotiv_lsl.hid_device import EmotivUsbWaitCancelled
 
-            ## Get the device info
-            device = self.get_hid_device()
-            hid_device = open_emotiv_hid_device(device)
-            self.on_hid_device_opened(hid_device, device)
-            if self.is_reverse_engineer_mode:
-                logger.debug(f'hid_device: {hid_device}\n\twith path: {device["path"]}\n')
+            device = None
 
-            if recorder is None and _pending_record_path is not None:
-                from emotiv_lsl.epocx_wire import try_get_report_descriptor_hex
+            def _close_hid_device() -> None:
+                nonlocal hid_device
+                if hid_device is None:
+                    return
+                try:
+                    hid_device.close()
+                except Exception:
+                    pass
+                hid_device = None
 
-                desc_hex = try_get_report_descriptor_hex(hid_device)
-                hdr = header_from_hid_device(
-                    device,
-                    serial_source=getattr(self, "serial_source", "hid") or "hid",
-                    adc_div=float(getattr(self, "adc_div", 7.8)),
-                    eeg_hz=float(getattr(self, "eeg_rate", 128)),
-                    mems_hz=float(getattr(self, "mems_rate", 32)),
-                    headset_serial=getattr(self, "headset_serial", None),
-                    headset_fw=getattr(self, "headset_fw", None),
-                    dongle_fw=getattr(self, "dongle_fw", None),
-                    eeg_bits=16 if float(getattr(self, "adc_div", 7.8)) > 4.0 else 14,
-                    mems_bits=getattr(self, "mems_bits", None),
-                    read_size=self.READ_SIZE,
-                    read_timeout_ms=self.hid_read_timeout_ms,
-                    report_descriptor=desc_hex,
-                )
-                if self.serial_number:
-                    hdr.serial = str(self.serial_number)
-                elif device.get("serial_number"):
-                    sn = device["serial_number"]
-                    hdr.serial = sn.decode("utf-8", errors="replace") if isinstance(sn, bytes) else str(sn)
-                recorder = WireSessionRecorder(_pending_record_path, hdr)
-                recorder.open()
-                print(f"Recording HID session to {_pending_record_path}")
-                if desc_hex:
-                    print(f"  report_descriptor: {len(desc_hex)//2} bytes captured")
+            def _setup_live_recorder(opened_device: Dict[str, Any]) -> None:
+                nonlocal recorder
+                if recorder is None and _pending_record_path is not None:
+                    from emotiv_lsl.epocx_wire import (
+                        WireSessionRecorder,
+                        header_from_hid_device,
+                        try_get_report_descriptor_hex,
+                    )
 
-            elif recorder is not None and getattr(recorder, "_f", None) is None:
-                recorder.open()
+                    desc_hex = try_get_report_descriptor_hex(hid_device)
+                    hdr = header_from_hid_device(
+                        opened_device,
+                        serial_source=getattr(self, "serial_source", "hid") or "hid",
+                        adc_div=float(getattr(self, "adc_div", 7.8)),
+                        eeg_hz=float(getattr(self, "eeg_rate", 128)),
+                        mems_hz=float(getattr(self, "mems_rate", 32)),
+                        headset_serial=getattr(self, "headset_serial", None),
+                        headset_fw=getattr(self, "headset_fw", None),
+                        dongle_fw=getattr(self, "dongle_fw", None),
+                        eeg_bits=16 if float(getattr(self, "adc_div", 7.8)) > 4.0 else 14,
+                        mems_bits=getattr(self, "mems_bits", None),
+                        read_size=self.READ_SIZE,
+                        read_timeout_ms=self.hid_read_timeout_ms,
+                        report_descriptor=desc_hex,
+                    )
+                    if self.serial_number:
+                        hdr.serial = str(self.serial_number)
+                    elif opened_device.get("serial_number"):
+                        sn = opened_device["serial_number"]
+                        hdr.serial = sn.decode("utf-8", errors="replace") if isinstance(sn, bytes) else str(sn)
+                    recorder = WireSessionRecorder(_pending_record_path, hdr)
+                    recorder.open()
+                    print(f"Recording HID session to {_pending_record_path}")
+                    if desc_hex:
+                        print(f"  report_descriptor: {len(desc_hex)//2} bytes captured")
+                elif recorder is not None and getattr(recorder, "_f", None) is None:
+                    recorder.open()
+
+            def _open_live_hid(*, lost: bool = False) -> bool:
+                nonlocal hid_device, device
+                from emotiv_lsl.hid_device import open_emotiv_hid_device_when_ready
+
+                try:
+                    device, hid_device = open_emotiv_hid_device_when_ready(
+                        stop_event=self.stop_event,
+                        lost=lost,
+                    )
+                except EmotivUsbWaitCancelled:
+                    print("Stopped while waiting for the Emotiv USB receiver.")
+                    return False
+
+                if hasattr(self, "headset_fw"):
+                    self.headset_fw = None
+                if hasattr(self, "headset_serial"):
+                    self.headset_serial = None
+
+                self.on_hid_device_opened(hid_device, device)
+                wait_headset = getattr(self, "wait_for_usb_headset", None)
+                if callable(wait_headset):
+                    try:
+                        wait_headset(hid_device, stop_event=self.stop_event)
+                    except EmotivUsbWaitCancelled:
+                        print("Stopped while waiting for the headset.")
+                        _close_hid_device()
+                        return False
+                ensure_crypto = getattr(self, "ensure_live_crypto", None)
+                if callable(ensure_crypto):
+                    ensure_crypto()
+                try:
+                    print(f"crypto_key: {self.get_crypto_key()}")
+                except Exception:
+                    logger.debug("crypto_key unavailable after HID open", exc_info=True)
+
+                if self.is_reverse_engineer_mode:
+                    logger.debug(f'hid_device: {hid_device}\n\twith path: {device["path"]}\n')
+
+                _setup_live_recorder(device)
+                return True
+
+            if not _open_live_hid(lost=False):
+                _close_hid_device()
+                if recorder is not None:
+                    try:
+                        recorder.close()
+                    except Exception:
+                        pass
+                return
 
         if self.has_motion_data and self.enable_motion_data and motion_outlet is None:
             motion_outlet = StreamOutlet(self.get_lsl_outlet_motion_stream_info())
@@ -357,7 +415,13 @@ class EmotivBase(EasyTimeSyncParsingMixin):
                         except Exception:
                             pass
                     _mark_disconnected(f"HID read error: {e}")
-                    raise
+                    if self.replay_source is not None:
+                        raise
+                    print(f"HID read error: {e}")
+                    _close_hid_device()
+                    if not _open_live_hid(lost=True):
+                        break
+                    continue
 
                 # Capture every read outcome before validate/decode (including empty gaps).
                 _record_raw(data)

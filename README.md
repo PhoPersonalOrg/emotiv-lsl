@@ -145,13 +145,13 @@ pixi run python main.py
 ---
 
 ## Usage
-1. **Connect the dongle and turn on the headset**:
-   - Make sure the indicator lights signal an active connection.
-2. **Launch the LSL server**:
+1. **Launch the LSL server** (the USB receiver can be plugged in before or after launch):
    ```bash
    python main.py
    ```
-   On Windows, the console stays visible while the headset link is still coming up. After the first successful EEG connection (and again if you restore the console and the link comes back), the window hides to the system tray. Left-click the tray icon, or choose **Toggle Console**, to show it again; **Exit** quits. The same tray flashes the icon and taskbar if an established headset EEG link is later lost, plays a system exclamation tone, and shows a self-dismissing balloon (`Headset connection lost`, ~5s). Reconnect clears the flash and balloon. This tray behavior is Windows-only; macOS and Linux keep the console in the foreground.
+   If the Emotiv USB receiver is not plugged in, the app prints that the receiver needs to be plugged in and waits. After the dongle appears, it waits for the headset if needed, then starts streaming. You can also connect the dongle and turn on the headset first; make sure the indicator lights signal an active connection.
+2. **Wait for streaming to start**:
+   On Windows, the console stays visible while the USB receiver or headset link is still coming up. After the first successful EEG connection (and again if you restore the console and the link comes back), the window hides to the system tray. Left-click the tray icon, or choose **Toggle Console**, to show it again; **Exit** quits. The same tray flashes the icon and taskbar if an established headset EEG link is later lost, plays a system exclamation tone, and shows a self-dismissing balloon (`Headset connection lost`, ~5s). Reconnect clears the flash and balloon. This tray behavior is Windows-only; macOS and Linux keep the console in the foreground.
 3. **Visualize the signal**:
    - In the conda environment, install and launch `bsl_stream_viewer`:
      ```bash
