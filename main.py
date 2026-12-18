@@ -511,13 +511,13 @@ def run_emotiv_loop(replay_path: Path = None, replay_speed: float = 1.0, record_
         replay_source=replay_source,
         replay_speed=replay_speed,
         record_path=record_path,
+        stop_event=_quit_requested,
         **serial_kwargs,
     )
     if replay_source is not None:
         replay_source.apply_serial_to(emotiv_epoc_x)
-
-    crypto_key = emotiv_epoc_x.get_crypto_key()
-    print(f'crypto_key: {crypto_key}')
+        crypto_key = emotiv_epoc_x.get_crypto_key()
+        print(f'crypto_key: {crypto_key}')
     emotiv_epoc_x.main_loop()
 
 def on_toggle_clicked(icon, item):

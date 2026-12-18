@@ -194,8 +194,11 @@ class EmotivEpocX(EmotivBase):
 
     def __attrs_post_init__(self):
         if self.cipher is None:
-            crypto_key = self.get_crypto_key()
-            self.cipher = AES.new(crypto_key, AES.MODE_ECB)
+            # Live USB startup may construct before the dongle is plugged in.
+            # Replay without a serial yet is completed later by apply_serial_to().
+            if self.serial_number is not None:
+                crypto_key = self.get_crypto_key()
+                self.cipher = AES.new(crypto_key, AES.MODE_ECB)
         else:
             self._explicit_cipher_provided = True
             print("working cipher was provided on startup!")
@@ -241,11 +244,71 @@ class EmotivEpocX(EmotivBase):
             self.cipher = AES.new(self.get_crypto_key(), AES.MODE_ECB)
 
 
+    def _serial_from_hid_device(self, device: Dict[str, Any]) -> Optional[str]:
+        raw = device.get("serial_number")
+        if not raw:
+            return None
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+    def _print_usb_feature_report(self, cfg: UsbHeadsetConfig) -> None:
+        print(
+            f"USB Feature Report 0x00: headset=EPOCX-{self.headset_serial} "
+            f"headset_fw=0x{cfg.headset_fw:04X} dongle_fw=0x{cfg.dongle_fw:04X} "
+            f"eeg={self.eeg_rate}Hz/{16 if self.adc_div == ADC_DIV_16BIT else 14}b "
+            f"mems={self.mems_rate}Hz/{self.mems_bits}b "
+            f"crypto={'V4-AES256' if self.is_v4 else 'V2-AES128'}"
+        )
+
+    def ensure_live_crypto(self) -> None:
+        """Build the AES cipher once a live USB serial / Feature Report is available."""
+        if self._explicit_cipher_provided:
+            return
+        if self.serial_number is None and not self.is_v4:
+            return
+        self.cipher = AES.new(self.get_crypto_key(), AES.MODE_ECB)
+
+    def wait_for_usb_headset(
+        self,
+        hid_device: Any,
+        *,
+        poll_interval_sec: float = 0.5,
+        stop_event: Any = None,
+    ) -> Optional[UsbHeadsetConfig]:
+        """If Feature Report 0x00 shows the headset is off, wait until it turns on."""
+        from emotiv_lsl.hid_device import (
+            HEADSET_WAITING_MSG,
+            EmotivUsbWaitCancelled,
+            USB_WAIT_POLL_SEC,
+            _stop_requested,
+            _wait_or_cancel,
+        )
+
+        cfg = read_usb_feature_report_00(hid_device)
+        if cfg is None or cfg.headset_fw != 0:
+            return cfg
+
+        print(HEADSET_WAITING_MSG)
+        interval = USB_WAIT_POLL_SEC if poll_interval_sec is None else poll_interval_sec
+        wait_stop = stop_event if stop_event is not None else getattr(self, "stop_event", None)
+        while True:
+            if _stop_requested(wait_stop):
+                raise EmotivUsbWaitCancelled("Headset wait cancelled")
+            _wait_or_cancel(interval, wait_stop)
+            cfg = read_usb_feature_report_00(hid_device)
+            if cfg is None:
+                # Feature Report disappeared; keep the V2 dongle-serial path.
+                return None
+            if cfg.headset_fw != 0:
+                self.apply_usb_feature_config(cfg)
+                self._print_usb_feature_report(cfg)
+                return cfg
+        ## END while True...
+
     def on_hid_device_opened(self, hid_device: Any, device: Dict[str, Any]) -> None:
         """Query USB Feature Report 0x00 (and apply optional Output Report 0x00 mode switch) on live HID open."""
-        if self.serial_number is None and device.get("serial_number"):
-            sn = device["serial_number"]
-            self.serial_number = sn.decode("utf-8", errors="replace") if isinstance(sn, bytes) else str(sn)
+        device_serial = self._serial_from_hid_device(device)
+        if device_serial:
+            self.serial_number = device_serial
 
         cfg = read_usb_feature_report_00(hid_device)
         if any(v is not None for v in (self.target_eeg_rate, self.target_eeg_bits, self.target_mems_rate, self.target_mems_bits)):
@@ -266,13 +329,9 @@ class EmotivEpocX(EmotivBase):
         if cfg is not None:
             self.apply_usb_feature_config(cfg)
             if cfg.headset_fw != 0:
-                print(
-                    f"USB Feature Report 0x00: headset=EPOCX-{self.headset_serial} "
-                    f"headset_fw=0x{cfg.headset_fw:04X} dongle_fw=0x{cfg.dongle_fw:04X} "
-                    f"eeg={self.eeg_rate}Hz/{16 if self.adc_div == ADC_DIV_16BIT else 14}b "
-                    f"mems={self.mems_rate}Hz/{self.mems_bits}b "
-                    f"crypto={'V4-AES256' if self.is_v4 else 'V2-AES128'}"
-                )
+                self._print_usb_feature_report(cfg)
+
+        self.ensure_live_crypto()
 
 
     def get_crypto_key(self) -> bytearray:

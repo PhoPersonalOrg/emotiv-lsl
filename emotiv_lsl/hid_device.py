@@ -14,7 +14,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 # Brain Actuated Technologies / Emotiv Inc. 2.4 GHz USB HID receivers (EPOC / EPOC+ / EPOC X).
@@ -24,6 +24,39 @@ EMOTIV_RECEIVER_VID_PIDS: Tuple[Tuple[int, int], ...] = (
     (0x21A1, 0x0001),
 )
 EMOTIV_EXTENDER_PID = 0xED03
+
+USB_WAIT_POLL_SEC = 0.5
+USB_OPEN_RETRY_ATTEMPTS = 8
+USB_OPEN_RETRY_DELAY_SEC = 0.25
+USB_PREFERRED_INTERFACE_WAIT_SEC = 2.0
+USB_RECEIVER_NOT_FOUND_MSG = (
+    "Emotiv USB receiver not found "
+    "(no HID device with vendor 0x1234/0x21A1 or manufacturer Emotiv)"
+)
+USB_EEG_INTERFACE_NOT_READY_MSG = (
+    "Emotiv USB receiver found but EEG interface "
+    "((usage_page & 0xFF00) == 0xFF00 and usage==2 / interface_number==1) was not present"
+)
+USB_RECEIVER_WAITING_MSG = (
+    "Emotiv USB receiver is not plugged in. Plug in the USB receiver; waiting..."
+)
+USB_RECEIVER_FOUND_MSG = "Emotiv USB receiver found."
+USB_RECEIVER_LOST_MSG = (
+    "Emotiv USB receiver was disconnected. Plug in the USB receiver; waiting..."
+)
+HEADSET_WAITING_MSG = "Waiting for the headset to be turned on..."
+
+
+class EmotivUsbReceiverNotFound(Exception):
+    """Raised when no Emotiv 2.4 GHz USB HID receiver is currently enumerated."""
+
+
+class EmotivUsbEegInterfaceNotReady(Exception):
+    """Raised when an Emotiv receiver is present but the EEG HID interface is not ready."""
+
+
+class EmotivUsbWaitCancelled(Exception):
+    """Raised when a USB/headset wait is cancelled by process quit."""
 
 
 @dataclass
@@ -104,10 +137,7 @@ def find_emotiv_hid_device(*, require_preferred_interface: bool = False) -> Dict
     """
     candidates = list_emotiv_hid_devices()
     if not candidates:
-        raise Exception(
-            "Emotiv USB receiver not found "
-            "(no HID device with vendor 0x1234/0x21A1 or manufacturer Emotiv)"
-        )
+        raise EmotivUsbReceiverNotFound(USB_RECEIVER_NOT_FOUND_MSG)
 
     preferred = [d for d in candidates if _is_preferred_eeg_interface(d)]
     if preferred:
@@ -115,10 +145,7 @@ def find_emotiv_hid_device(*, require_preferred_interface: bool = False) -> Dict
         return with_serial_pref[0] if with_serial_pref else preferred[0]
 
     if require_preferred_interface and sys.platform != "darwin":
-        raise Exception(
-            "Emotiv USB receiver found but EEG interface "
-            "((usage_page & 0xFF00) == 0xFF00 and usage==2 / interface_number==1) was not present"
-        )
+        raise EmotivUsbEegInterfaceNotReady(USB_EEG_INTERFACE_NOT_READY_MSG)
 
     non_status = [d for d in candidates if not _is_status_only_interface(d)]
     pool = non_status if non_status else candidates
@@ -144,6 +171,113 @@ def open_emotiv_hid_device(device: Optional[Dict[str, Any]] = None):
     hid_device = hid.device()
     hid_device.open_path(path)
     return hid_device
+
+
+def _stop_requested(stop_event: Any) -> bool:
+    return stop_event is not None and bool(stop_event.is_set())
+
+
+def _wait_or_cancel(poll_interval_sec: float, stop_event: Any) -> None:
+    interval = max(0.0, float(poll_interval_sec))
+    if stop_event is not None:
+        if stop_event.wait(interval):
+            raise EmotivUsbWaitCancelled("USB wait cancelled")
+        return
+    if interval > 0:
+        time.sleep(interval)
+
+
+def wait_for_emotiv_hid_device(
+    *,
+    poll_interval_sec: float = USB_WAIT_POLL_SEC,
+    stop_event: Any = None,
+    announce: bool = True,
+    preferred_interface_wait_sec: float = USB_PREFERRED_INTERFACE_WAIT_SEC,
+    lost: bool = False,
+) -> Dict[str, Any]:
+    """Re-enumerate until an Emotiv USB receiver is present, then return its HID dict.
+
+    Prints a one-time waiting message when the dongle is absent. After the
+    receiver appears, briefly retries until the EEG interface is ready, then
+    falls back to the normal discovery preference order.
+    """
+    printed_waiting = False
+    preferred_deadline: Optional[float] = None
+
+    while True:
+        if _stop_requested(stop_event):
+            raise EmotivUsbWaitCancelled("USB wait cancelled")
+        try:
+            device = find_emotiv_hid_device(require_preferred_interface=True)
+        except EmotivUsbReceiverNotFound:
+            preferred_deadline = None
+            if announce and not printed_waiting:
+                print(USB_RECEIVER_LOST_MSG if lost else USB_RECEIVER_WAITING_MSG)
+                printed_waiting = True
+            _wait_or_cancel(poll_interval_sec, stop_event)
+            continue
+        except EmotivUsbEegInterfaceNotReady:
+            now = time.monotonic()
+            if preferred_deadline is None:
+                preferred_deadline = now + max(0.0, float(preferred_interface_wait_sec))
+            if now < preferred_deadline:
+                _wait_or_cancel(poll_interval_sec, stop_event)
+                continue
+            device = find_emotiv_hid_device(require_preferred_interface=False)
+
+        if printed_waiting and announce:
+            print(USB_RECEIVER_FOUND_MSG)
+        return device
+
+
+def open_emotiv_hid_device_when_ready(
+    *,
+    poll_interval_sec: float = USB_WAIT_POLL_SEC,
+    stop_event: Any = None,
+    announce: bool = True,
+    lost: bool = False,
+    open_retry_attempts: int = USB_OPEN_RETRY_ATTEMPTS,
+    open_retry_delay_sec: float = USB_OPEN_RETRY_DELAY_SEC,
+    finder: Optional[Callable[..., Dict[str, Any]]] = None,
+    opener: Optional[Callable[[Dict[str, Any]], Any]] = None,
+) -> Tuple[Dict[str, Any], Any]:
+    """Wait for the USB receiver, then open it, retrying brief post-hotplug open failures."""
+    find_device = finder or wait_for_emotiv_hid_device
+    open_device = opener or open_emotiv_hid_device
+    attempts = max(1, int(open_retry_attempts))
+
+    while True:
+        if _stop_requested(stop_event):
+            raise EmotivUsbWaitCancelled("USB wait cancelled")
+        device = find_device(
+            poll_interval_sec=poll_interval_sec,
+            stop_event=stop_event,
+            announce=announce,
+            lost=lost,
+        )
+        last_error: Optional[BaseException] = None
+        for attempt in range(attempts):
+            if _stop_requested(stop_event):
+                raise EmotivUsbWaitCancelled("USB wait cancelled")
+            try:
+                return device, open_device(device)
+            except EmotivUsbWaitCancelled:
+                raise
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < attempts:
+                    _wait_or_cancel(open_retry_delay_sec, stop_event)
+        ## END for attempt in range(attempts)...
+
+        # Device vanished or stayed unopenable after hotplug; wait and try again.
+        lost = True
+        announce = True
+        if last_error is not None and announce:
+            print(
+                f"Emotiv USB receiver could not be opened ({last_error}). "
+                "Plug in the USB receiver; waiting..."
+            )
+        _wait_or_cancel(poll_interval_sec, stop_event)
 
 
 def parse_usb_feature_report_00(buf: bytes) -> UsbHeadsetConfig:
